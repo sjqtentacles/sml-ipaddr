@@ -14,7 +14,7 @@
 
      - full eight-hextet form           `2001:0db8:0000:0000:0000:0000:0000:0001`
      - compressed `::` for one run of   `2001:db8::1`
-       consecutive zero hextets (RFC 4291 §2.2)
+       consecutive zero hextets (RFC 4291 §2.2); it must stand for at least one
      - IPv4-mapped / embedded form      `::ffff:192.0.2.1`  (lower 32 bits as dotted decimal)
 
    Formatting follows RFC 5952 canonical form:
@@ -37,11 +37,10 @@
    Robust numeric parsing
    ----------------------
    All numeric fields parsed from untrusted strings -- IPv4 octets and the
-   IPv4/IPv6 CIDR prefix length -- are range-checked via IntInf (bounded to a
-   fixed 32-bit signed range) before the tighter octet/prefix bounds are
-   applied, so an oversized value yields NONE rather than raising Overflow.
-   This keeps behaviour identical under MLton (32-bit Int) and Poly/ML (63-bit
-   Int); both are fixed width, only IntInf is arbitrary precision.
+   IPv4/IPv6 CIDR prefix length -- must be one to three decimal digits with no
+   sign, space, trailing text or leading zero. Anything else, including an
+   oversized value, yields NONE and never raises Overflow, identically under
+   MLton (32-bit Int) and Poly/ML (63-bit Int).
 
    Classification
    --------------
@@ -51,7 +50,18 @@
      - `Private`   : 10/8, 172.16/12, 192.168/16 (v4) ; fc00::/7 (v6, unique-local)
      - `LinkLocal` : 169.254/16 (v4) ; fe80::/10 (v6)
      - `Multicast` : 224/4 (v4) ; ff00::/8 (v6)
-     - `Public`    : anything else *)
+     - `Public`    : anything else
+
+   An IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) has the class of its IPv4
+   address.
+
+   `Public` does not mean reachable: it includes unspecified, shared,
+   documentation, benchmarking and reserved blocks. To decide whether an address
+   is on the public Internet use `Class.isGlobal`, which is false for every
+   block that the IANA special-purpose registries mark as not globally
+   reachable, for multicast, for 6to4 (2002::/16) and for IPv6 outside
+   2000::/3. IPv4-mapped and NAT64 (64:ff9b::/96) addresses are judged by the
+   IPv4 address they carry. *)
 
 signature IPV4 =
 sig
@@ -82,6 +92,7 @@ sig
   sig
     datatype class = Loopback | Private | LinkLocal | Multicast | Public
     val classify : t -> class
+    val isGlobal : t -> bool
     val toString : class -> string
   end
 end
@@ -113,6 +124,7 @@ sig
   sig
     datatype class = Loopback | Private | LinkLocal | Multicast | Public
     val classify : t -> class
+    val isGlobal : t -> bool
     val toString : class -> string
   end
 end

@@ -8,26 +8,26 @@
    integer 0..255. Combine big-endian into a Word32.word.
 
    IPv6: at most one `::`. Split around it into a left half and a right half
-   (either may be empty). The right half may end with an IPv4 dotted quad
+   (either may be empty). Only the right half may end with an IPv4 dotted quad
    (occupying the last two hextets). Parse hextets in both halves; fill the
-   middle with zeros so the total is 8.
+   middle with one or more zeros so the total is 8.
 
    Formatting (RFC 5952): the longest run of all-zero hextets (length >= 2) is
    compressed to `::`, ties broken leftmost. IPv4-mapped addresses
    (`::ffff:a.b.c.d`) emit the lower 32 bits as dotted decimal. *)
 
-(* Parse an int from untrusted input without ever raising Overflow. On this
-   toolchain MLton's Int is 32-bit and Poly/ML's is 63-bit (both fixed width;
-   only IntInf is arbitrary), so a plain Int.fromString raises Overflow on
-   MLton for a value past 2^31 while Poly/ML would accept it: a crash and a
-   cross-compiler divergence. Parse via IntInf and bound to a fixed 32-bit
-   signed range so both compilers behave identically; callers apply their own
-   tighter range check (octet 0..255, prefix 0..32 / 0..128) afterward. *)
+(* Parse an octet or prefix length from untrusted input: one to three decimal
+   digits, with no sign, space, trailing text or leading zero ("010" is 8 to
+   inet_aton and 10 to others, so it is refused). Int.fromString allows all of
+   those, and raises Overflow on MLton (32-bit Int) for a value past 2^31;
+   three digits always fit. Callers apply their own range check (octet 0..255,
+   prefix 0..32 / 0..128) afterward. *)
 fun parseIntBounded s =
-  case IntInf.fromString s of
-      SOME n => if n >= ~2147483648 andalso n <= 2147483647
-                then SOME (IntInf.toInt n) else NONE
-    | NONE => NONE
+  if size s < 1 orelse size s > 3
+     orelse not (List.all Char.isDigit (explode s))
+     orelse (size s > 1 andalso String.sub (s, 0) = #"0")
+  then NONE
+  else Int.fromString s
 
 structure Ipv4 : IPV4 =
 struct
@@ -151,6 +151,30 @@ struct
         else Public
       end
 
+    (* Blocks that are not globally reachable: IANA IPv4 Special-Purpose
+       Address Registry, plus multicast. *)
+    val notGlobal : (Word32.word * int) list =
+      [ (0wx00000000, 8)      (* 0.0.0.0/8 this network *)
+      , (0wx0A000000, 8)      (* 10.0.0.0/8 private *)
+      , (0wx64400000, 10)     (* 100.64.0.0/10 shared (carrier NAT) *)
+      , (0wx7F000000, 8)      (* 127.0.0.0/8 loopback *)
+      , (0wxA9FE0000, 16)     (* 169.254.0.0/16 link-local *)
+      , (0wxAC100000, 12)     (* 172.16.0.0/12 private *)
+      , (0wxC0000000, 24)     (* 192.0.0.0/24 protocol assignments *)
+      , (0wxC0000200, 24)     (* 192.0.2.0/24 documentation *)
+      , (0wxC0A80000, 16)     (* 192.168.0.0/16 private *)
+      , (0wxC6120000, 15)     (* 198.18.0.0/15 benchmarking *)
+      , (0wxC6336400, 24)     (* 198.51.100.0/24 documentation *)
+      , (0wxCB007100, 24)     (* 203.0.113.0/24 documentation *)
+      , (0wxE0000000, 4)      (* 224.0.0.0/4 multicast *)
+      , (0wxF0000000, 4) ]    (* 240.0.0.0/4 reserved, and broadcast *)
+
+    fun isGlobal w =
+      w = 0wxC0000009 orelse w = 0wxC000000A   (* 192.0.0.9, .10: anycast *)
+      orelse not (List.exists
+                    (fn (a, p) => Cidr.contains { addr = a, prefix = p } w)
+                    notGlobal)
+
     fun toString cl =
       case cl of
           Loopback => "loopback"
@@ -205,7 +229,8 @@ struct
       | NONE => NONE
 
   (* Parse a colon-delimited segment list, recognising a trailing IPv4 quad
-     (only allowed as the final segment). Returns the hextets in order. *)
+     (only allowed as the final segment; the caller must not pass one from the
+     left of a `::`). Returns the hextets in order. *)
   fun parseSegments (segs : string list) : Word16.word list option =
     case segs of
         [] => SOME []
@@ -253,13 +278,16 @@ struct
             val rightSegs =
               if rightStr = "" then [] else String.fields (fn c => c = #":") rightStr
           in
-            case (parseSegments leftSegs, parseSegments rightSegs) of
+            (* a dotted quad may only end the whole address *)
+            if String.isSubstring "." leftStr then NONE
+            else case (parseSegments leftSegs, parseSegments rightSegs) of
                 (SOME lhs, SOME rhs) =>
                   let
                     val lhsN = List.length lhs
                     val rhsN = List.length rhs
                   in
-                    if lhsN + rhsN > 8 then NONE
+                    (* `::` stands for at least one group *)
+                    if lhsN + rhsN >= 8 then NONE
                     else
                       let
                         val zerosNeeded = 8 - lhsN - rhsN
@@ -415,10 +443,33 @@ struct
   struct
     datatype class = Loopback | Private | LinkLocal | Multicast | Public
 
+    (* The IPv4 address held in hextets i and i+1. *)
+    fun v4At (hv, i) =
+      Word32.fromLarge (Word16.toLarge (Vector.sub (hv, i))) * 0wx10000
+      + Word32.fromLarge (Word16.toLarge (Vector.sub (hv, i + 1)))
+
+    fun startsWith (hv, hs) =
+      let fun go (_, []) = true
+            | go (i, x :: xs) = Vector.sub (hv, i) = x andalso go (i + 1, xs)
+      in go (0, hs) end
+
+    (* ::ffff:0:0/96, IPv4-mapped *)
+    fun isMapped hv = startsWith (hv, [0w0, 0w0, 0w0, 0w0, 0w0, 0wxFFFF])
+
+    fun fromV4Class cl =
+      case cl of
+          Ipv4.Class.Loopback => Loopback
+        | Ipv4.Class.Private => Private
+        | Ipv4.Class.LinkLocal => LinkLocal
+        | Ipv4.Class.Multicast => Multicast
+        | Ipv4.Class.Public => Public
+
     fun classify ({ h = hv } : t) =
       let
         val h0 = Vector.sub (hv, 0)
       in
+        if isMapped hv then fromV4Class (Ipv4.Class.classify (v4At (hv, 6)))
+        else
         if Vector.length hv = 8 andalso
            Vector.sub (hv, 0) = 0w0 andalso
            Vector.sub (hv, 1) = 0w0 andalso
@@ -432,6 +483,38 @@ struct
         else if Word16.>> (h0, 0w9) = 0wx7E then Private          (* fc00::/7 *)
         else if Word16.>> (h0, 0w6) = 0wx3FA then LinkLocal       (* fe80::/10 *)
         else Public
+      end
+
+    (* Exceptions in 2001::/23 that are globally reachable, by the IANA IPv6
+       Special-Purpose Address Registry. *)
+    fun globalIn2001 hv =
+      let
+        val h1 = Vector.sub (hv, 1)
+        val h2 = Vector.sub (hv, 2)
+        val h7 = Vector.sub (hv, 7)
+      in
+        (startsWith (hv, [0wx2001, 0w1, 0w0, 0w0, 0w0, 0w0, 0w0])
+         andalso (h7 = 0w1 orelse h7 = 0w2))      (* 2001:1::1, ::2 anycast *)
+        orelse h1 = 0w3                           (* 2001:3::/32 AMT *)
+        orelse (h1 = 0w4 andalso h2 = 0wx112)     (* 2001:4:112::/48 AS112 *)
+        orelse (h1 >= 0wx20 andalso h1 <= 0wx3F)  (* ORCHIDv2, drone IDs *)
+      end
+
+    fun isGlobal ({ h = hv } : t) =
+      let
+        val h0 = Vector.sub (hv, 0)
+        val h1 = Vector.sub (hv, 1)
+      in
+        if isMapped hv orelse startsWith (hv, [0wx64, 0wxFF9B, 0w0, 0w0, 0w0, 0w0])
+        then Ipv4.Class.isGlobal (v4At (hv, 6))   (* and 64:ff9b::/96 NAT64 *)
+        else if Word16.>> (h0, 0w13) <> 0w1
+        then false                                (* outside 2000::/3 *)
+        else if h0 = 0wx2002
+        then false                                (* 2002::/16 6to4 *)
+        else if h0 = 0wx2001 andalso h1 < 0wx200
+        then globalIn2001 hv                      (* 2001::/23 protocols *)
+        else not (h0 = 0wx2001 andalso h1 = 0wxDB8            (* documentation *)
+                  orelse h0 = 0wx3FFF andalso h1 < 0wx1000)   (* 3fff::/20 *)
       end
 
     fun toString cl =

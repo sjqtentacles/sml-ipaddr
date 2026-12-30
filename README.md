@@ -12,7 +12,7 @@ Part of the `sjqtentacles` monorepo of SML libraries.
 
 - **IPv4**: dotted-decimal parse/format, byte conversion, CIDR
   (`network` / `broadcast` / `contains` / `hosts`), classification
-  (loopback / private / link-local / multicast / public)
+  (loopback / private / link-local / multicast / public, and `isGlobal`)
 - **IPv6**: full, compressed (`::`), and IPv4-mapped (`::ffff:a.b.c.d`) parsing;
   RFC 5952 canonical formatting (lowercase hex, longest zero-run compressed);
   CIDR and classification analogous to IPv4
@@ -20,15 +20,19 @@ Part of the `sjqtentacles` monorepo of SML libraries.
 
 ## Status
 
-Working, tested (62 deterministic checks, byte-identical under MLton and
+Working, tested (210 deterministic checks, byte-identical under MLton and
 Poly/ML). No dependencies beyond the Basis library.
 
-Numeric fields parsed from untrusted strings (IPv4 octets, IPv4/IPv6 CIDR
-prefix lengths) are range-checked via `IntInf` and bounded to a fixed 32-bit
-signed range, so an oversized value returns `NONE` instead of raising
-`Overflow`. This matters because on this toolchain MLton's `Int` is 32-bit and
-Poly/ML's is 63-bit (both fixed width; only `IntInf` is arbitrary precision),
-so an unchecked parse would crash on MLton and diverge from Poly/ML.
+Parsing is strict. IPv4 octets and CIDR prefix lengths must be plain decimal
+numbers: signs, spaces, trailing text and leading zeros return `NONE`, and so
+does an oversized value (never `Overflow`). In IPv6, `::` must stand for at
+least one group, and a dotted quad may only end the address.
+
+`Class.classify` returns `Public` for everything outside its four named classes,
+including unspecified, documentation and reserved addresses. For an allow-list
+or deny-list use `Class.isGlobal`, which follows the IANA special-purpose
+address registries. Both look through IPv4-mapped IPv6 addresses, so
+`::ffff:127.0.0.1` is loopback.
 
 ## Dependencies
 
